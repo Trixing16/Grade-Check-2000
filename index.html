@@ -356,6 +356,7 @@
     </select>
     <div style="width:100%;height:1px;background:var(--border);margin:6px 0;"></div>
     <button class="mode-btn" onclick="exportGradeCSV()">⤓ EXPORT CSV</button>
+    <button class="mode-btn" onclick="exportGradeDXF()" title="Two files: coloured grade surface (3DFACEs) and downhill arrows (LINEs)">⤓ EXPORT DXF</button>
     <button class="mode-btn" onclick="clearGrade()">CLEAR</button>
     <button class="mode-btn" onclick="redrawGrade()">REDRAW</button>
   </div>
@@ -1080,6 +1081,18 @@ const GRADE_BANDS = [
 ];
 GRADE_BANDS.forEach(b => b.color = new THREE.Color(b.hex));
 const bandOf = pct => GRADE_BANDS.findIndex(b => pct <= b.max);
+// Display offsets above the terrain (metres); removed again on DXF export so RLs are true
+const GRADE_LIFT = 0.3, ARROW_LIFT = 0.1;
+// DXF: one layer per band, coloured with the nearest AutoCAD index colour
+const GRADE_DXF = [
+  { layer: 'GRADE_0-8',   aci: 92 },
+  { layer: 'GRADE_8-10',  aci: 90 },
+  { layer: 'GRADE_10-11', aci: 50 },
+  { layer: 'GRADE_11-12', aci: 40 },
+  { layer: 'GRADE_12-13', aci: 30 },
+  { layer: 'GRADE_13-14', aci: 10 },
+  { layer: 'GRADE_GT14',  aci: 14 },
+];
 
 const grade = {
   drawing: false, drawPts: [], mouse: null,
@@ -1475,7 +1488,7 @@ function solvePlane(cell, cs) {
 
 function renderGrade() {
   grade.mesh = disposeObj(grade.mesh); grade.arrows = disposeObj(grade.arrows);
-  const t = terrain, cs = grade.cs, lift = 0.3;
+  const t = terrain, cs = grade.cs, lift = GRADE_LIFT;
   const sub = Math.max(1, Math.round(cs / 2.5));     // drape: subdivide each cell ~2.5 m
   const pos = [], col = [], faceToCell = [];
   const apos = [], acol = [];
@@ -1520,7 +1533,7 @@ function renderGrade() {
     const g = Math.hypot(cell.a, cell.b); if (g < 1e-6) return;
     const dx = -cell.a / g, dy = -cell.b / g, px = -dy, py = dx, half = cs * 0.2;
     const pts = [[cx + dx * half, cy + dy * half], [cx - dx * half + px * half * 0.6, cy - dy * half + py * half * 0.6], [cx - dx * half - px * half * 0.6, cy - dy * half - py * half * 0.6]];
-    const W = pts.map(([x, y]) => t.toWorld(x, y, zAt(x, y) + 0.1));
+    const W = pts.map(([x, y]) => t.toWorld(x, y, zAt(x, y) + ARROW_LIFT));
     grade.cellArrow.set(ci, apos.length / 3);
     for (const [u, v] of [[0, 1], [1, 2], [2, 0]]) { apos.push(W[u].x, W[u].y, W[u].z, W[v].x, W[v].y, W[v].z); acol.push(color.r, color.g, color.b, color.r, color.g, color.b); }
   });
@@ -1732,6 +1745,59 @@ function exportGradeCSV() {
   a.download = (fileLabel.replace(/\.[^.]+$/, '') || 'grade') + `_grade_${grade.method}_${grade.cs}m.csv`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+// ── DXF export: two files, the coloured grade surface (3DFACEs) and the downhill arrows (LINEs).
+//    Real E/N/RL coordinates, one layer per grade band (shown band, so manual paint is included).
+function saveFile(parts, name, type) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob(parts, { type }));
+  a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
+function dxfParts(entities) {
+  const head = ['0', 'SECTION', '2', 'TABLES',
+    '0', 'TABLE', '2', 'LTYPE', '70', '1',
+    '0', 'LTYPE', '2', 'CONTINUOUS', '70', '0', '3', 'Solid line', '72', '65', '73', '0', '40', '0.0',
+    '0', 'ENDTAB',
+    '0', 'TABLE', '2', 'LAYER', '70', String(GRADE_DXF.length)];
+  for (const l of GRADE_DXF) head.push('0', 'LAYER', '2', l.layer, '70', '0', '62', String(l.aci), '6', 'CONTINUOUS');
+  head.push('0', 'ENDTAB', '0', 'ENDSEC', '0', 'SECTION', '2', 'ENTITIES');
+  return [head.join('\r\n') + '\r\n', ...entities, ['0', 'ENDSEC', '0', 'EOF'].join('\r\n') + '\r\n'];
+}
+
+function exportGradeDXF() {
+  if (!grade.mesh || !terrain) return;
+  const t = terrain;
+  // overlay buffers are in viewer space → back to metric, minus the display lift
+  const reader = (obj, lift) => {
+    const p = obj.geometry.attributes.position.array;
+    return (i, code) => {
+      const [e, n, z] = t.toMetric({ x: p[i * 3], y: p[i * 3 + 1], z: p[i * 3 + 2] });
+      return `1${code}\r\n${e.toFixed(3)}\r\n2${code}\r\n${n.toFixed(3)}\r\n3${code}\r\n${(z - lift).toFixed(3)}\r\n`;
+    };
+  };
+  const layerOf = ci => GRADE_DXF[shownBand(grade.cells[ci])].layer;
+  const base = (fileLabel.replace(/\.[^.]+$/, '') || 'grade') + `_grade_${grade.method}_${grade.cs}m`;
+
+  const v = reader(grade.mesh, GRADE_LIFT), faces = [];
+  grade.faceToCell.forEach((ci, f) => {
+    if (grade.cells[ci].erased) return;
+    const i = f * 3;
+    faces.push(`0\r\n3DFACE\r\n8\r\n${layerOf(ci)}\r\n` + v(i, 0) + v(i + 1, 1) + v(i + 2, 2) + v(i + 2, 3));
+  });
+  saveFile(dxfParts(faces), base + '_surface.dxf', 'application/dxf');
+
+  if (!grade.arrows) return;
+  const w = reader(grade.arrows, GRADE_LIFT + ARROW_LIFT), lines = [];
+  for (const [ci, start] of grade.cellArrow) {
+    if (grade.cells[ci].erased) continue;
+    for (let s = 0; s < 3; s++) lines.push(`0\r\nLINE\r\n8\r\n${layerOf(ci)}\r\n` + w(start + s * 2, 0) + w(start + s * 2 + 1, 1));
+  }
+  // slight delay so the browser treats it as a second download rather than replacing the first
+  setTimeout(() => saveFile(dxfParts(lines), base + '_arrows.dxf', 'application/dxf'), 400);
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
